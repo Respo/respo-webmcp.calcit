@@ -3,8 +3,8 @@
 为 Respo / Calcit Web 应用提供零弱类型（`hits: 0`、`hygiene: 0`）、强类型的 WebMCP（`navigator.modelContext` / `document.modelContext`）集成与组件生命周期 Hook，可直接与 Chrome WebMCP 以及 `worktools/webmcp-sidechat` 互操作。
 
 - 源码在线浏览：<a href="https://repo.calcit-lang.org/calcit-viewer/?repo=Respo/respo-webmcp.calcit" target="_blank" rel="noopener noreferrer">Calcit Viewer</a>
-- 状态：`production`（`0.1.1`，纯 Calcit / Respo 库）
-- 依赖：`Respo/respo.calcit 0.22.0`、`calcit-lang/js-ffi 0.2.59`，要求 `calcit >= 0.80.6`
+- 状态：`production`（`0.2.0`，纯 Calcit / Respo 库）
+- 依赖：`Respo/respo.calcit 0.22.3`、`calcit-lang/js-ffi 0.2.59`，要求 `calcit >= 0.80.6`
 
 ## 安装
 
@@ -13,8 +13,8 @@
 ```cirru.no-check
 {} (:calcit-version |>=0.80.6)
   :dependencies $ {}
-    |Respo/respo.calcit |0.22.0
-    |Respo/respo-webmcp.calcit |0.1.1
+    |Respo/respo.calcit |0.22.3
+    |Respo/respo-webmcp.calcit |0.2.0
     |calcit-lang/js-ffi |0.2.59
 ```
 
@@ -24,7 +24,7 @@
 
 ### 1. `respo-webmcp.schema` — JSON Schema 与工具契约
 
-提供闭合递归 ADT `JsonSchema`、行为标注 `ToolAnnotations`（实现 `Emptyable`）、工具定义 `WebMcpTool` 与对象安全 Trait `WebMcpProvider`。
+提供闭合递归 ADT `JsonSchema`、行为标注 `ToolAnnotations`（实现 `Emptyable`）、同步工具 `WebMcpTool`、异步工具 `WebMcpAsyncTool`（`AsyncToolHandler` + `async-tool` 构造器）与对象安全 Trait `WebMcpProvider`。
 
 - Schema 构造器：`schema-string`、`schema-number`、`schema-int`、`schema-bool`、`schema-enum`、`schema-array`、`schema-object`
 - 序列化与参数校验：`schema->json-value`、`annotations->json-value` 将契约转为跨端闭合 `JsonValue`；`validate-tool-args` 在调用处理器前校验 `:required` 字段与属性类型契约
@@ -52,16 +52,17 @@ let
 
 - `resolve-model-context`：`-> (Option ModelContextHost)`，在 Native 或不支持 WebMCP 的浏览器中安全返回 `None`
 - `webmcp-supported?`：`-> Bool`
-- `json-value->js-object` / `js-args->map` / `build-tool-descriptor`：基于 `to-js-dict` 与 `JsonHost` 零动态属性遍历转换参数与 MCP `CallToolResult`；`js-args->map` 返回 `Result (Map String JsonValue) String`，解码或 Schema 校验失败时通过 `respo.schema/warn-log!` 记录告警并返回 `isError: true` 结果，`build-tool-descriptor` 在执行期从 `*registered-tools` 动态读取最新 `WebMcpTool` 处理器以避免陈旧闭包
+- `json-value->js-object` / `js-args->map` / `build-tool-descriptor` / `build-async-tool-descriptor`：基于 `to-js-dict` 与 `JsonHost` 零动态属性遍历转换参数与 MCP `CallToolResult`；`js-args->map` 返回 `Result (Map String JsonValue) String`，解码或 Schema 校验失败时通过 `respo.schema/warn-log!` 记录告警并返回 `isError: true` 结果；`build-tool-descriptor` 与 `build-async-tool-descriptor` 在执行期从 `*registered-tools` 动态读取最新处理器以避免陈旧闭包；异步工具返回真实的浏览器 `Promise`，通过 `try-js` 捕获同步异常并在参数非法或抛错时立即以 `isError: true` 兑现 Promise
 
 ### 3. `respo-webmcp.core` — 注册表、生命周期 Hook 与声明式表单属性
 
 - **工具注册表**：
-  - `register-tool!` / `unregister-tool!` / `register-owned-tool!` / `unregister-owned-tool!`：在浏览器支持 WebMCP 时自动同步至 `ModelContextHost`，同时以 `RegisteredTool`（`:tool` + `:owner` `List CoordKey`）写入 `*registered-tools`；多组件重复注册同名工具时发出告警，并保证旧组件卸载不会误注销当前活跃持有者的工具
-  - `registered-tool-names` / `invoke-local-tool!` / `validate-tool-args`：查询已注册工具，在校验 `JsonSchema`（必填字段与属性类型）通过后调用最新处理器
+  - `register-tool!` / `register-async-tool!` / `unregister-tool!` / `register-owned-tool!` / `register-owned-async-tool!` / `unregister-owned-tool!`：在浏览器支持 WebMCP 时自动同步至 `ModelContextHost`，同时以 `RegisteredTool`（统一 `ToolSpec` + `:owner` `List CoordKey`）写入 `*registered-tools`；多组件重复注册同名工具时发出告警，并保证旧组件卸载不会误注销当前活跃持有者的工具
+  - `registered-tool-names` / `invoke-local-tool!` / `invoke-local-async-tool!` / `validate-tool-args`：查询已注册工具，在校验 `JsonSchema`（必填字段与属性类型）通过后调用最新同步或异步处理器
   - `register-provider!` / `unregister-provider!`：按 `WebMcpProvider` Trait 批量注册/注销
 - **Respo 生命周期 Hook（`WebMcpHook` 实现 `respo.hooks/RespoPlugin`）**：
-  - `use-webmcp-tool` / `use-webmcp-tools` / `use-webmcp-cursor-tool` / `use-webmcp-cursor-tools`：返回 `WebMcpHook`，挂载 `(.ui hook)` 后每次渲染自动刷新已挂载工具的最新闭包处理器（零 `ModelContextHost` 重注册抖动），在工具名、描述、`input-schema` 或 `annotations` 变更时触发 `:update` 同步宿主，并在 `:unmount` 按持有者 cursor 安全注销
+  - `use-webmcp-tool` / `use-webmcp-tools` / `use-webmcp-cursor-tool` / `use-webmcp-cursor-tools`：同步工具 Hook，返回 `WebMcpHook`
+  - `use-webmcp-async-tool` / `use-webmcp-async-tools` / `use-webmcp-cursor-async-tool` / `use-webmcp-cursor-async-tools`：异步工具 Hook，共享同一套实时闭包刷新（零 `ModelContextHost` 重注册抖动）、Schema/标注签名哈希与持有者 cursor 卸载保护
 - **声明式 HTML 表单辅助**：
   - `form-tool-attrs`：生成 `:toolname`、`:tooldescription` 与可选 `:toolautosubmit` 属性 Map
   - `param-tool-attrs`：生成 `:toolparamdescription` 属性 Map
@@ -95,6 +96,43 @@ let
   assert= (get param-attrs :toolparamdescription) (Some "|User name")
 ```
 
+### 4. 异步 Promise 工具处理器（`WebMcpAsyncTool`）
+
+对于需要网络请求（`js-ffi.ajax/request-json!`）、Promise 链（`js-ffi.shared/promise-settled!`）或用户确认对话框的工具，使用 `async-tool` 构造 `WebMcpAsyncTool` 并通过 `use-webmcp-async-tool` / `register-async-tool!` 注册。浏览器宿主调用时会自动返回真实 `Promise`，处理器完成异步操作后调用 `done!` 兑现结果：
+
+```cirru
+ns demo.webmcp-async
+  :require
+    respo-webmcp.schema :refer $ AsyncToolHandler async-tool schema-object schema-string default-annotations
+    respo-webmcp.core :refer $ register-async-tool! unregister-tool! invoke-local-async-tool! use-webmcp-async-tool
+
+let
+    fetch-schema $ schema-object "|Fetch item by id"
+      {} $ |id $ schema-string "|Item identifier"
+      [] |id
+    fetch-tool $ async-tool |demo_async_fetch "|Fetch item asynchronously" fetch-schema (default-annotations)
+      fn (args done!)
+        fn-type AsyncToolHandler
+        match (get args |id)
+          (:some val)
+            match val
+              (:string id) (done! (Result :ok (str "|Fetched #" id)))
+              _ $ done! (Result :err "|id must be a string")
+          (:none) (done! (Result :err "|missing id"))
+    hook $ use-webmcp-async-tool |async-slot fetch-tool
+    *outcome $ ref $ assert-type None (Option (Result String String))
+  register-async-tool! fetch-tool
+  invoke-local-async-tool! |demo_async_fetch
+    {} $ |id (JsonValue :string |42)
+    fn (res)
+      fn-type $ Fn (Result String String) (-> Unit) (:features :io :js-ffi :state)
+      reset! *outcome $ Some res
+      , &unit
+  assert= @*outcome $ Some (Result :ok "|Fetched #42")
+  unregister-tool! |demo_async_fetch
+  assert= (:name (.ui hook)) :webmcp-tools-sentinel
+```
+
 ## 开发与验证
 
 ```bash
@@ -105,11 +143,11 @@ calcit calcit.cirru fix --workflow strict --verify --format json
 calcit calcit.cirru analyze weak-types --summary-only --format json
 calcit calcit.cirru test --require-match --summary-only
 calcit calcit.cirru js
+node scripts/test-webmcp-async.mjs
 calcit docs check-md README.md --dep ./
 ```
 
 ## 限制
 
 - 浏览器宿主注册仅在提供 `document.modelContext` 或 `navigator.modelContext` 的运行环境中生效，Native 与无 WebMCP 环境仅维护本地内存注册表 `*registered-tools`。
-- 工具处理器当前采用同步 `Result String String` 契约，不直接返回异步 `JsPromise`。
 - 声明式表单辅助函数只生成标准 HTML 属性 Map，不接管表单提交或事件拦截。

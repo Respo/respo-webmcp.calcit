@@ -51,6 +51,7 @@ jobs:
         run: |
           calcit calcit.cirru test --require-match --summary-only
           calcit calcit.cirru js
+          node scripts/test-webmcp-async.mjs
 
       - name: Verify README examples
         run: calcit docs check-md README.md --dep ./
