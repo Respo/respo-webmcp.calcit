@@ -10,51 +10,53 @@
     'respo-webmcp.core $ %{} 'FileEntry
       :defs $ {}
         '*hook-registered-names $ %{} 'CodeEntry
-          :doc "|Internal registry mapping WebMcpHook keys to currently registered tool names for clean updates and unmounts."
+          :doc "|Internal registry mapping WebMcpHook owner cursors to currently registered tool names for clean updates and unmounts."
           :code $ quote $ defref *hook-registered-names ({})
           :schema $ quote $ Ref
-            Map String $ List String
+            Map (List respo.schema/CoordKey) (List String)
           :tags $ #{} :internal
         '*hook-tool-slots $ %{} 'CodeEntry
-          :doc "|Internal registry mapping WebMcpHook keys to the latest tool list rendered by .ui."
+          :doc "|Internal registry mapping WebMcpHook owner cursors to the latest tool list rendered by .ui."
           :code $ quote $ defref *hook-tool-slots ({})
           :schema $ quote $ Ref
-            Map String $ List schema/WebMcpTool
+            Map (List respo.schema/CoordKey) (List schema/WebMcpTool)
           :tags $ #{} :internal
         '*registered-tools $ %{} 'CodeEntry
-          :doc "|In-memory mirror of registered WebMCP tools enabling deterministic Native/JS unit testing and headless inspection."
-          :code $ quote $ defref *registered-tools ({})
-          :schema $ quote $ Ref (Map String schema/WebMcpTool)
+          :doc "|In-memory mirror of active WebMCP tools keyed by tool name with live handler closures and owner cursors."
+          :code $ quote $ def *registered-tools ffi/*registered-tools
+          :schema $ quote $ Ref (Map String ffi/RegisteredTool)
         'WebMcpHook $ %{} 'CodeEntry
-          :doc "|Lifecycle-bound RespoPlugin registering a set of WebMCP tools on mount, syncing on updates, and unregistering on unmount."
-          :code $ quote $ defstruct WebMcpHook (:impls RespoPlugin) (:key String)
+          :doc "|Cursor-scoped RespoPlugin registering WebMCP tools on mount, refreshing live closures on render, syncing schema changes on update, and unregistering owned tools on unmount."
+          :code $ quote $ defstruct WebMcpHook (:impls RespoPlugin)
+            :cursor $ List respo-schema/CoordKey
             :tools $ List schema/WebMcpTool
           :schema $ quote StructDef
         'WebMcpHook-RespoPlugin $ %{} 'CodeEntry
-          :doc "|RespoPlugin implementation rendering a hidden sentinel component that attaches the WebMCP tool lifecycle effect."
+          :doc "|RespoPlugin implementation refreshing live handler closures and rendering a hidden sentinel component with the WebMCP lifecycle effect."
           :code $ quote $ defimpl WebMcpHook RespoPlugin
             .ui $ fn (self)
               let
-                  hook-key $ :key self
+                  cursor $ :cursor self
                   tools $ :tools self
                   signature $ tools-signature tools
-                swap! *hook-tool-slots $ fn (m) (assoc m hook-key tools)
+                swap! *hook-tool-slots $ fn (m) (assoc m cursor tools)
+                refresh-owned-tools! cursor tools
                 respo-schema/Component :name :webmcp-tools-sentinel :effects
-                  [] $ effect-webmcp-tools hook-key signature
+                  [] $ effect-webmcp-tools cursor signature
                   , :listeners ([]) :tree $ Some $ respo-schema/RenderNode :element
                     span $ respo-schema/DomProps :data-name (Some |webmcp-tools-sentinel) :aria-hidden (Some true) :style $ Some
                       {} $ :display :none
           :schema $ quote Impl
         'effect-webmcp-tools $ %{} 'CodeEntry
-          :doc "|Respo lifecycle effect registering WebMCP tools on :mount, re-syncing on :update, and unregistering on :unmount."
-          :code $ quote $ defeffect effect-webmcp-tools (hook-key _signature) (action _el _at?)
+          :doc "|Respo lifecycle effect registering WebMCP tools on :mount, re-syncing on :update, and unregistering owned tools on :unmount."
+          :code $ quote $ defeffect effect-webmcp-tools (owner-cursor _signature) (action _el _at?)
             cond
                 = action :mount
-                sync-hook-tools! hook-key
-              (= action :update) (sync-hook-tools! hook-key)
-              (= action :unmount) (teardown-hook-tools! hook-key)
+                sync-hook-tools! owner-cursor
+              (= action :update) (sync-hook-tools! owner-cursor)
+              (= action :unmount) (teardown-hook-tools! owner-cursor)
               true &unit
-          :schema $ quote $ Fn String String (-> respo-schema/Effect) (:features :io :js-ffi :state)
+          :schema $ quote $ Fn (List respo.schema/CoordKey) String (-> respo.schema/Effect) (:features :io :js-ffi :state)
         'form-tool-attrs $ %{} 'CodeEntry
           :doc "|Build declarative WebMCP HTML form attributes (:toolname, :tooldescription, and optional :toolautosubmit)."
           :code $ quote $ defn form-tool-attrs (tool-name description auto-submit?)
@@ -76,50 +78,100 @@
               assert= (get a2 :tooldescription) (Some "|Create an item")
               assert= (get a2 :toolautosubmit) None
             :tags $ #{} :unit
+        'global-owner-cursor $ %{} 'CodeEntry
+          :doc "|Default owner cursor for imperative register-tool! calls outside component hooks."
+          :code $ quote $ defn global-owner-cursor ()
+            assert-type ([] :respo-webmcp/global) (List respo-schema/CoordKey)
+          :schema $ quote $ Fn
+            -> $ List respo.schema/CoordKey
+          :tags $ #{} :internal
+        'hook-key->cursor $ %{} 'CodeEntry
+          :doc "|Convert a String hook key into a single-segment List CoordKey owner cursor."
+          :code $ quote $ defn hook-key->cursor (hook-key)
+            [] $ assert-type hook-key respo-schema/CoordKey
+          :schema $ quote $ Fn String
+            -> $ List respo.schema/CoordKey
+          :tags $ #{} :internal
         'invoke-local-tool! $ %{} 'CodeEntry
-          :doc "|Invoke a locally registered WebMCP tool by name with typed JsonValue arguments for headless execution and unit tests."
+          :doc "|Validate arguments against the registered tool input-schema and invoke its live handler locally."
           :code $ quote $ defn invoke-local-tool! (tool-name args)
             match (get @*registered-tools tool-name)
-              (:some tool)
-                let
-                    handler $ :handler tool
-                  handler args
+              (:some entry)
+                ffi/execute-tool-with-validation! (:tool entry) args
               (:none)
                 Result :err $ str "|WebMCP tool not found: " tool-name
           :schema $ quote $ Fn String (Map String JsonValue)
             -> $ Result String String
-            :features :io :state
-          :tests $ [] $ %{} 'TestEntry (:name |register-invoke-and-unregister)
-            :code $ quote $ let
-                tool $ schema/WebMcpTool :name |test_echo :description "|Echo text" :input-schema
-                  schema/schema-object "|Echo params"
-                    {} $ |text $ schema/schema-string |Message
-                    [] |text
-                  , :annotations (schema/default-annotations) :handler $ fn (args)
-                    fn-type $ Fn (Map String JsonValue)
-                      -> $ Result String String
-                      :features :io :state
-                    match (get args |text)
-                      (:some text-val)
-                        match text-val
-                          (:string s)
-                            Result :ok $ str |echo: s
-                          _ $ Result :err "|missing text argument"
-                      (:none) (Result :err "|missing text argument")
-              register-tool! tool
-              assert= (contains? @*registered-tools |test_echo) true
-              assert=
-                invoke-local-tool! |test_echo $ {} $ |text (JsonValue :string |hello)
-                Result :ok |echo:hello
-              assert=
-                invoke-local-tool! |test_echo $ {}
-                Result :err "|missing text argument"
-              unregister-tool! |test_echo
-              assert= (contains? @*registered-tools |test_echo) false
-              assert=
-                invoke-local-tool! |test_echo $ {}
-                Result :err "|WebMCP tool not found: test_echo"
-            :tags $ #{} :unit
+            :features :io :js-ffi :state
+          :tests $ []
+            %{} 'TestEntry (:name |register-invoke-and-unregister)
+              :code $ quote $ let
+                  *invocations $ ref 0
+                  tool $ schema/WebMcpTool :name |test_echo :description "|Echo text" :input-schema
+                    schema/schema-object "|Echo params"
+                      {} $ |text $ schema/schema-string |Message
+                      [] |text
+                    , :annotations (schema/default-annotations) :handler $ fn (args)
+                      fn-type $ Fn (Map String JsonValue)
+                        -> $ Result String String
+                        :features :io :state
+                      swap! *invocations $ fn (n) (+ n 1)
+                      match (get args |text)
+                        (:some text-val)
+                          match text-val
+                            (:string s)
+                              Result :ok $ str |echo: s
+                            _ $ Result :err "|unexpected non-string text"
+                        (:none) (Result :err "|missing text argument")
+                register-tool! tool
+                assert= (contains? @*registered-tools |test_echo) true
+                assert=
+                  invoke-local-tool! |test_echo $ {} $ |text (JsonValue :string |hello)
+                  Result :ok |echo:hello
+                assert= @*invocations 1
+                assert=
+                  invoke-local-tool! |test_echo $ {}
+                  Result :err "|Missing required argument: text"
+                assert= @*invocations 1
+                assert=
+                  invoke-local-tool! |test_echo $ {} $ |text (JsonValue :number 42)
+                  Result :err "|Invalid argument 'text': expected string"
+                assert= @*invocations 1
+                unregister-tool! |test_echo
+                assert= (contains? @*registered-tools |test_echo) false
+                assert=
+                  invoke-local-tool! |test_echo $ {}
+                  Result :err "|WebMCP tool not found: test_echo"
+              :tags $ #{} :unit
+            %{} 'TestEntry (:name |live-handler-closure-update-without-re-register)
+              :code $ quote $ let
+                  make-tool $ fn (captured-state)
+                    fn-type $ Fn String $ -> schema/WebMcpTool
+                    schema/WebMcpTool :name |live_closure_tool :description "|Read latest closed-over component state" :input-schema
+                      schema/schema-object |Empty ({}) ([])
+                      , :annotations (schema/default-annotations) :handler $ fn (_args)
+                        fn-type $ Fn (Map String JsonValue)
+                          -> $ Result String String
+                          :features :io :state
+                        Result :ok $ str |state: captured-state
+                  hook-v1 $ use-webmcp-tool |live-closure-slot $ make-tool |v1
+                  _comp-v1 $ .ui hook-v1
+                sync-hook-tools! $ :cursor hook-v1
+                assert=
+                  invoke-local-tool! |live_closure_tool $ {}
+                  Result :ok |state:v1
+                let
+                    hook-v2 $ use-webmcp-tool |live-closure-slot $ make-tool |v2
+                    _comp-v2 $ .ui hook-v2
+                  assert=
+                    tools-signature $ :tools hook-v1
+                    tools-signature $ :tools hook-v2
+                  assert=
+                    invoke-local-tool! |live_closure_tool $ {}
+                    Result :ok |state:v2
+                  teardown-hook-tools! $ :cursor hook-v2
+                  assert= (contains? @*registered-tools |live_closure_tool) false
+              :tags $ #{} :unit
         'param-tool-attrs $ %{} 'CodeEntry
           :doc "|Build declarative WebMCP HTML input/param attributes (:toolparamdescription)."
           :code $ quote $ defn param-tool-attrs (description)
@@ -133,6 +185,53 @@
                 attrs $ param-tool-attrs "|Search query string"
               assert= (get attrs :toolparamdescription) (Some "|Search query string")
             :tags $ #{} :unit
+        'refresh-owned-tools! $ %{} 'CodeEntry
+          :doc "|Refresh live WebMcpTool entries in *registered-tools for an already-mounted owner cursor without re-registering on ModelContextHost."
+          :code $ quote $ defn refresh-owned-tools! (owner-cursor tools)
+            when (contains? @*hook-registered-names owner-cursor)
+              loop
+                  xs tools
+                fn-type $ Fn (List schema/WebMcpTool) (-> Unit) (:features :state)
+                match (destruct-list xs)
+                  (:none) &unit
+                  (:some head tail)
+                    do
+                      let
+                          tool-name $ :name head
+                        match (get @*registered-tools tool-name)
+                          (:some entry)
+                            when
+                              = (:owner entry) owner-cursor
+                              swap! *registered-tools $ fn (m)
+                                assoc m tool-name $ ffi/RegisteredTool :tool head :owner owner-cursor
+                              , &unit
+                          (:none) &unit
+                      recur tail
+            , &unit
+          :schema $ quote $ Fn (List respo.schema/CoordKey) (List schema/WebMcpTool) (-> Unit) (:features :state)
+          :tags $ #{} :internal
+        'register-owned-tool! $ %{} 'CodeEntry
+          :doc "|Register a WebMcpTool under a specific owner cursor, warning when overtaking an active tool owned by a different cursor."
+          :code $ quote $ defn register-owned-tool! (owner-cursor tool)
+            let
+                tool-name $ :name tool
+                existing? $ get @*registered-tools tool-name
+              match existing?
+                (:some prev-entry)
+                  do
+                    when
+                      not= (:owner prev-entry) owner-cursor
+                      respo-schema/warn-log! $ str "|[respo-webmcp] Duplicate tool name registered by multiple components: " tool-name "| (previous owner: "
+                        .debug $ :owner prev-entry
+                        , "|, new owner: " (.debug owner-cursor) "|)"
+                    ffi/host-unregister-tool! tool-name
+                    , &unit
+                (:none) &unit
+              swap! *registered-tools $ fn (m)
+                assoc m tool-name $ ffi/RegisteredTool :tool tool :owner owner-cursor
+              ffi/host-register-tool! tool
+              , &unit
+          :schema $ quote $ Fn (List respo.schema/CoordKey) schema/WebMcpTool (-> Unit) (:features :io :js-ffi :state)
         'register-provider! $ %{} 'CodeEntry
           :doc "|Register all WebMCP tools exposed by a WebMcpProvider implementation."
           :code $ quote $ defn register-provider! (provider)
@@ -177,10 +276,7 @@
         'register-tool! $ %{} 'CodeEntry
           :doc "|Register a WebMcpTool in the local registry and, when in a WebMCP-enabled browser, on ModelContextHost."
           :code $ quote $ defn register-tool! (tool)
-            swap! *registered-tools $ fn (m)
-              assoc m (:name tool) tool
-            ffi/host-register-tool! tool
-            , &unit
+            register-owned-tool! (global-owner-cursor) tool
           :schema $ quote $ Fn schema/WebMcpTool (-> Unit) (:features :io :js-ffi :state)
         'registered-tool-names $ %{} 'CodeEntry
           :doc "|Return the list of currently registered WebMCP tool names from the local registry."
@@ -190,14 +286,14 @@
             -> $ List String
             :features :state
         'sync-hook-tools! $ %{} 'CodeEntry
-          :doc "|Internal helper replacing previously registered hook tools with the latest rendered tool list."
-          :code $ quote $ defn sync-hook-tools! (hook-key)
+          :doc "|Internal helper replacing previously registered hook tools owned by a cursor with the latest rendered tool list."
+          :code $ quote $ defn sync-hook-tools! (owner-cursor)
             let
-                prev-names $ match (get @*hook-registered-names hook-key)
+                prev-names $ match (get @*hook-registered-names owner-cursor)
                   (:some names) names
                   (:none)
                     assert-type ([]) (List String)
-                next-tools $ match (get @*hook-tool-slots hook-key)
+                next-tools $ match (get @*hook-tool-slots owner-cursor)
                   (:some tools) tools
                   (:none)
                     assert-type ([]) (List schema/WebMcpTool)
@@ -207,25 +303,25 @@
                 match (destruct-list xs)
                   (:none) &unit
                   (:some head tail)
-                    do (unregister-tool! head) (recur tail)
+                    do (unregister-owned-tool! owner-cursor head) (recur tail)
               loop
                   xs next-tools
                 fn-type $ Fn (List schema/WebMcpTool) (-> Unit) (:features :io :js-ffi :state)
                 match (destruct-list xs)
                   (:none) &unit
                   (:some head tail)
-                    do (register-tool! head) (recur tail)
+                    do (register-owned-tool! owner-cursor head) (recur tail)
               let
                   next-names $ map next-tools $ fn (t) (:name t)
-                swap! *hook-registered-names $ fn (m) (assoc m hook-key next-names)
+                swap! *hook-registered-names $ fn (m) (assoc m owner-cursor next-names)
               , &unit
-          :schema $ quote $ Fn String (-> Unit) (:features :io :js-ffi :state)
+          :schema $ quote $ Fn (List respo.schema/CoordKey) (-> Unit) (:features :io :js-ffi :state)
           :tags $ #{} :internal
         'teardown-hook-tools! $ %{} 'CodeEntry
-          :doc "|Internal helper unregistering all tools owned by a WebMcpHook key on unmount."
-          :code $ quote $ defn teardown-hook-tools! (hook-key)
+          :doc "|Internal helper unregistering tools still owned by a WebMcpHook cursor on unmount."
+          :code $ quote $ defn teardown-hook-tools! (owner-cursor)
             let
-                prev-names $ match (get @*hook-registered-names hook-key)
+                prev-names $ match (get @*hook-registered-names owner-cursor)
                   (:some names) names
                   (:none)
                     assert-type ([]) (List String)
@@ -235,19 +331,88 @@
                 match (destruct-list xs)
                   (:none) &unit
                   (:some head tail)
-                    do (unregister-tool! head) (recur tail)
-              swap! *hook-registered-names $ fn (m) (dissoc m hook-key)
-              swap! *hook-tool-slots $ fn (m) (dissoc m hook-key)
+                    do (unregister-owned-tool! owner-cursor head) (recur tail)
+              swap! *hook-registered-names $ fn (m) (dissoc m owner-cursor)
+              swap! *hook-tool-slots $ fn (m) (dissoc m owner-cursor)
               , &unit
-          :schema $ quote $ Fn String (-> Unit) (:features :js-ffi :state)
+          :schema $ quote $ Fn (List respo.schema/CoordKey) (-> Unit) (:features :js-ffi :state)
           :tags $ #{} :internal
         'tools-signature $ %{} 'CodeEntry
-          :doc "|Compute a stable string signature from tool names and descriptions to trigger Respo effect updates."
+          :doc "|Compute a deterministic JSON signature from tool names, descriptions, input schemas, and annotations to trigger Respo effect updates."
           :code $ quote $ defn tools-signature (tools)
-            foldl tools | $ fn (acc t)
-              str acc (:name t) |: (:description t) |;
+            json:stringify $ JsonValue :array $ map tools
+              fn (t)
+                JsonValue :array $ []
+                  JsonValue :string $ :name t
+                  JsonValue :string $ :description t
+                  schema/schema->signature-value $ :input-schema t
+                  schema/annotations->signature-value $ :annotations t
           :schema $ quote $ Fn (List schema/WebMcpTool) (-> String)
           :tags $ #{} :internal
+          :tests $ [] $ %{} 'TestEntry
+            :name |sensitive-to-schema-and-annotations-insensitive-to-handler
+            :code $ quote $ let
+                handler-a $ fn (_args)
+                  fn-type $ Fn (Map String JsonValue)
+                    -> $ Result String String
+                    :features :io :state
+                  Result :ok |a
+                handler-b $ fn (_args)
+                  fn-type $ Fn (Map String JsonValue)
+                    -> $ Result String String
+                    :features :io :state
+                  Result :ok |b
+                schema-v1 $ schema/schema-object "|Search params"
+                  {} $ |query $ schema/schema-string "|Query text"
+                  [] |query
+                schema-v2 $ schema/schema-object "|Search params"
+                  {}
+                    |query $ schema/schema-string "|Query text"
+                    |limit $ schema/schema-int "|Max items"
+                  [] |query
+                schema-v3 $ schema/schema-object "|Search params"
+                  {} $ |query $ schema/schema-string "|Query text"
+                  []
+                ann-v1 $ schema/default-annotations
+                ann-v2 $ schema/ToolAnnotations :read-only-hint true :destructive-hint false :idempotent-hint false
+                t-base $ schema/WebMcpTool :name |search :description "|Search items" :input-schema schema-v1 :annotations ann-v1 :handler handler-a
+                t-same-meta $ schema/WebMcpTool :name |search :description "|Search items" :input-schema schema-v1 :annotations ann-v1 :handler handler-b
+                t-diff-prop $ schema/WebMcpTool :name |search :description "|Search items" :input-schema schema-v2 :annotations ann-v1 :handler handler-a
+                t-diff-req $ schema/WebMcpTool :name |search :description "|Search items" :input-schema schema-v3 :annotations ann-v1 :handler handler-a
+                t-diff-ann $ schema/WebMcpTool :name |search :description "|Search items" :input-schema schema-v1 :annotations ann-v2 :handler handler-a
+              assert=
+                tools-signature $ [] t-base
+                tools-signature $ [] t-same-meta
+              assert=
+                not=
+                  tools-signature $ [] t-base
+                  tools-signature $ [] t-diff-prop
+                , true
+              assert=
+                not=
+                  tools-signature $ [] t-base
+                  tools-signature $ [] t-diff-req
+                , true
+              assert=
+                not=
+                  tools-signature $ [] t-base
+                  tools-signature $ [] t-diff-ann
+                , true
+            :tags $ #{} :unit
+        'unregister-owned-tool! $ %{} 'CodeEntry
+          :doc "|Unregister a WebMCP tool only if the given owner cursor is still the active owner in *registered-tools."
+          :code $ quote $ defn unregister-owned-tool! (owner-cursor tool-name)
+            match (get @*registered-tools tool-name)
+              (:some entry)
+                if
+                  = (:owner entry) owner-cursor
+                  do
+                    swap! *registered-tools $ fn (m) (dissoc m tool-name)
+                    ffi/host-unregister-tool! tool-name
+                    , true
+                  , false
+              (:none) false
+          :schema $ quote $ Fn (List respo.schema/CoordKey) String (-> Bool) (:features :js-ffi :state)
         'unregister-provider! $ %{} 'CodeEntry
           :doc "|Unregister all WebMCP tools exposed by a WebMcpProvider implementation."
           :code $ quote $ defn unregister-provider! (provider)
@@ -270,10 +435,51 @@
             ffi/host-unregister-tool! tool-name
             , &unit
           :schema $ quote $ Fn String (-> Unit) (:features :js-ffi :state)
+        'use-webmcp-cursor-tool $ %{} 'CodeEntry
+          :doc "|Create a WebMcpHook RespoPlugin managing a single WebMcpTool scoped to an explicit List CoordKey component cursor."
+          :code $ quote $ defn use-webmcp-cursor-tool (cursor tool)
+            WebMcpHook :cursor cursor :tools $ [] tool
+          :schema $ quote $ Fn (List respo.schema/CoordKey) schema/WebMcpTool (-> WebMcpHook)
+        'use-webmcp-cursor-tools $ %{} 'CodeEntry
+          :doc "|Create a WebMcpHook RespoPlugin managing multiple WebMcpTool entries scoped to an explicit List CoordKey component cursor."
+          :code $ quote $ defn use-webmcp-cursor-tools (cursor tools) (WebMcpHook :cursor cursor :tools tools)
+          :schema $ quote $ Fn (List respo.schema/CoordKey) (List schema/WebMcpTool) (-> WebMcpHook)
+          :tests $ [] $ %{} 'TestEntry (:name |multi-segment-coord-cursor-ownership)
+            :code $ quote $ let
+                cursor-1 $ assert-type ([] :panel |editor 0) (List respo-schema/CoordKey)
+                cursor-2 $ assert-type ([] :panel |editor 1) (List respo-schema/CoordKey)
+                t1 $ schema/WebMcpTool :name |cursor_save :description "|Save editor" :input-schema
+                  schema/schema-object |Empty ({}) ([])
+                  , :annotations (schema/default-annotations) :handler $ fn (_args)
+                    fn-type $ Fn (Map String JsonValue)
+                      -> $ Result String String
+                      :features :io :state
+                    Result :ok |editor-0
+                t2 $ schema/WebMcpTool :name |cursor_save :description "|Save editor" :input-schema
+                  schema/schema-object |Empty ({}) ([])
+                  , :annotations (schema/default-annotations) :handler $ fn (_args)
+                    fn-type $ Fn (Map String JsonValue)
+                      -> $ Result String String
+                      :features :io :state
+                    Result :ok |editor-1
+                h1 $ use-webmcp-cursor-tools cursor-1 $ [] t1
+                h2 $ use-webmcp-cursor-tools cursor-2 $ [] t2
+                _c1 $ .ui h1
+              sync-hook-tools! cursor-1
+              let
+                  _c2 $ .ui h2
+                sync-hook-tools! cursor-2
+              teardown-hook-tools! cursor-1
+              assert=
+                invoke-local-tool! |cursor_save $ {}
+                Result :ok |editor-1
+              teardown-hook-tools! cursor-2
+              assert= (contains? @*registered-tools |cursor_save) false
+            :tags $ #{} :unit
         'use-webmcp-tool $ %{} 'CodeEntry
-          :doc "|Create a WebMcpHook RespoPlugin managing the lifecycle of a single WebMcpTool."
+          :doc "|Create a WebMcpHook RespoPlugin managing the lifecycle of a single WebMcpTool under a String hook key."
           :code $ quote $ defn use-webmcp-tool (hook-key tool)
-            WebMcpHook :key hook-key :tools $ [] tool
+            WebMcpHook :cursor (hook-key->cursor hook-key) :tools $ [] tool
           :schema $ quote $ Fn String schema/WebMcpTool (-> WebMcpHook)
           :tests $ [] $ %{} 'TestEntry (:name |plugin-ui-renders-sentinel-component)
             :code $ quote $ let
@@ -290,50 +496,100 @@
               assert=
                 count $ :effects comp
                 , 1
-              sync-hook-tools! |demo-hook
+              sync-hook-tools! $ :cursor plugin
               assert=
                 invoke-local-tool! |hook_demo $ {}
                 Result :ok |ok
-              teardown-hook-tools! |demo-hook
+              teardown-hook-tools! $ :cursor plugin
               assert= (contains? @*registered-tools |hook_demo) false
             :tags $ #{} :unit
         'use-webmcp-tools $ %{} 'CodeEntry
-          :doc "|Create a WebMcpHook RespoPlugin managing the lifecycle of multiple WebMcpTool entries."
-          :code $ quote $ defn use-webmcp-tools (hook-key tools) (WebMcpHook :key hook-key :tools tools)
+          :doc "|Create a WebMcpHook RespoPlugin managing the lifecycle of multiple WebMcpTool entries under a String hook key."
+          :code $ quote $ defn use-webmcp-tools (hook-key tools)
+            WebMcpHook :cursor (hook-key->cursor hook-key) :tools tools
           :schema $ quote $ Fn String (List schema/WebMcpTool) (-> WebMcpHook)
-          :tests $ [] $ %{} 'TestEntry (:name |plugin-ui-updates-and-cleans-up-multiple-tools)
-            :code $ quote $ let
-                t1 $ schema/WebMcpTool :name |multi_a :description "|Tool A" :input-schema
-                  schema/schema-object |Empty ({}) ([])
-                  , :annotations (schema/default-annotations) :handler $ fn (_args)
-                    fn-type $ Fn (Map String JsonValue)
-                      -> $ Result String String
-                      :features :io :state
-                    Result :ok |a
-                t2 $ schema/WebMcpTool :name |multi_b :description "|Tool B" :input-schema
-                  schema/schema-object |Empty ({}) ([])
-                  , :annotations (schema/default-annotations) :handler $ fn (_args)
-                    fn-type $ Fn (Map String JsonValue)
-                      -> $ Result String String
-                      :features :io :state
-                    Result :ok |b
-                plugin $ use-webmcp-tools |multi-hook $ [] t1 t2
-                comp $ .ui plugin
-              assert= (:name comp) :webmcp-tools-sentinel
-              assert=
-                count $ :effects comp
-                , 1
-              sync-hook-tools! |multi-hook
-              assert=
-                invoke-local-tool! |multi_a $ {}
-                Result :ok |a
-              assert=
-                invoke-local-tool! |multi_b $ {}
-                Result :ok |b
-              teardown-hook-tools! |multi-hook
-              assert= (contains? @*registered-tools |multi_a) false
-              assert= (contains? @*registered-tools |multi_b) false
-            :tags $ #{} :unit
+          :tests $ []
+            %{} 'TestEntry (:name |plugin-ui-updates-and-cleans-up-multiple-tools)
+              :code $ quote $ let
+                  t1 $ schema/WebMcpTool :name |multi_a :description "|Tool A" :input-schema
+                    schema/schema-object |Empty ({}) ([])
+                    , :annotations (schema/default-annotations) :handler $ fn (_args)
+                      fn-type $ Fn (Map String JsonValue)
+                        -> $ Result String String
+                        :features :io :state
+                      Result :ok |a
+                  t2 $ schema/WebMcpTool :name |multi_b :description "|Tool B" :input-schema
+                    schema/schema-object |Empty ({}) ([])
+                    , :annotations (schema/default-annotations) :handler $ fn (_args)
+                      fn-type $ Fn (Map String JsonValue)
+                        -> $ Result String String
+                        :features :io :state
+                      Result :ok |b
+                  plugin $ use-webmcp-tools |multi-hook $ [] t1 t2
+                  comp $ .ui plugin
+                assert= (:name comp) :webmcp-tools-sentinel
+                assert=
+                  count $ :effects comp
+                  , 1
+                sync-hook-tools! $ :cursor plugin
+                assert=
+                  invoke-local-tool! |multi_a $ {}
+                  Result :ok |a
+                assert=
+                  invoke-local-tool! |multi_b $ {}
+                  Result :ok |b
+                teardown-hook-tools! $ :cursor plugin
+                assert= (contains? @*registered-tools |multi_a) false
+                assert= (contains? @*registered-tools |multi_b) false
+              :tags $ #{} :unit
+            %{} 'TestEntry
+              :name |owner-scoped-unregistration-preserves-active-duplicate-owner
+              :code $ quote $ let
+                  tool-a $ schema/WebMcpTool :name |shared_tool :description "|Shared tool from component A" :input-schema
+                    schema/schema-object |Empty ({}) ([])
+                    , :annotations (schema/default-annotations) :handler $ fn (_args)
+                      fn-type $ Fn (Map String JsonValue)
+                        -> $ Result String String
+                        :features :io :state
+                      Result :ok |owner-a
+                  tool-b $ schema/WebMcpTool :name |shared_tool :description "|Shared tool from component B" :input-schema
+                    schema/schema-object |Empty ({}) ([])
+                    , :annotations (schema/default-annotations) :handler $ fn (_args)
+                      fn-type $ Fn (Map String JsonValue)
+                        -> $ Result String String
+                        :features :io :state
+                      Result :ok |owner-b
+                  hook-a $ use-webmcp-tools |comp-a $ [] tool-a
+                  hook-b $ use-webmcp-tools |comp-b $ [] tool-b
+                  _comp-a $ .ui hook-a
+                sync-hook-tools! $ :cursor hook-a
+                assert=
+                  invoke-local-tool! |shared_tool $ {}
+                  Result :ok |owner-a
+                let
+                    _comp-b $ .ui hook-b
+                  sync-hook-tools! $ :cursor hook-b
+                assert=
+                  invoke-local-tool! |shared_tool $ {}
+                  Result :ok |owner-b
+                let
+                    _rerender-stale-a $ .ui hook-a
+                  assert=
+                    invoke-local-tool! |shared_tool $ {}
+                    Result :ok |owner-b
+                teardown-hook-tools! $ :cursor hook-a
+                assert= (contains? @*registered-tools |shared_tool) true
+                assert=
+                  invoke-local-tool! |shared_tool $ {}
+                  Result :ok |owner-b
+                teardown-hook-tools! $ :cursor hook-b
+                assert= (contains? @*registered-tools |shared_tool) false
+              :tags $ #{} :unit
+        'validate-tool-args $ %{} 'CodeEntry
+          :doc "|Validate tool arguments against a JsonSchema (:required fields and declared property types)."
+          :code $ quote $ defn validate-tool-args (input-schema args) (schema/validate-tool-args input-schema args)
+          :schema $ quote $ Fn schema/JsonSchema (Map String JsonValue)
+            -> $ Result Unit String
       :ns $ %{} 'NsEntry $ :code
         quote $ ns respo-webmcp.core $ :require
           respo.core :refer $ defeffect span
@@ -344,6 +600,10 @@
           respo-webmcp.ffi :as ffi
     'respo-webmcp.ffi $ %{} 'FileEntry
       :defs $ {}
+        '*registered-tools $ %{} 'CodeEntry
+          :doc "|In-memory registry of active WebMCP tools keyed by tool name with live handler closures and owner cursors."
+          :code $ quote $ defref *registered-tools ({})
+          :schema $ quote $ Ref (Map String RegisteredTool)
         'JsonHost $ %{} 'CodeEntry
           :doc "|External JavaScript JSON host capability for safe serialization across JS boundaries."
           :code $ quote $ deftrait JsonHost
@@ -376,24 +636,38 @@
             :names $ {} (:execute-tool |executeTool) (:get-tools |getTools) (:provide-context! |provideContext) (:register-tool! |registerTool) (:unregister-tool! |unregisterTool)
           :schema $ quote Trait
           :tags $ #{} :ffi :js-host
+        'RegisteredTool $ %{} 'CodeEntry
+          :doc "|Active WebMCP tool registry entry pairing the latest WebMcpTool value with its owning component cursor."
+          :code $ quote $ defstruct RegisteredTool (:tool schema/WebMcpTool)
+            :owner $ List respo-schema/CoordKey
+          :schema $ quote StructDef
         'ToolDescriptorDict $ %{} 'CodeEntry
           :doc "|Closed WebMCP registerTool descriptor payload encoded via to-js-dict."
           :code $ quote $ defstruct ToolDescriptorDict (:name String) (:description String) (:input-schema JsObject) (:annotations schema/ToolAnnotations)
           :schema $ quote StructDef
           :tags $ #{} :internal
         'build-tool-descriptor $ %{} 'CodeEntry
-          :doc "|Build a browser WebMCP registerTool JS descriptor with typed inputSchema, annotations, and execute callback."
+          :doc "|Build a browser WebMCP registerTool JS descriptor that resolves the live tool entry from *registered-tools at execution time."
           :code $ quote $ defn build-tool-descriptor (tool)
             let
+                tool-name $ :name tool
                 input-schema-js $ json-value->js-object $ schema/schema->json-value (:input-schema tool)
-                descriptor $ to-js-dict $ ToolDescriptorDict :name (:name tool) :description (:description tool) :input-schema input-schema-js :annotations (:annotations tool)
-                handler $ :handler tool
+                descriptor $ to-js-dict $ ToolDescriptorDict :name tool-name :description (:description tool) :input-schema input-schema-js :annotations (:annotations tool)
                 execute-fn $ fn (raw-args)
                   fn-type $ Fn (JsNullish JsObject) (-> JsObject) (:features :io :js-ffi :state)
                   let
-                      args-map $ js-args->map raw-args
-                      result $ handler args-map
-                    match result
+                      outcome $ match (js-args->map raw-args)
+                        (:err decode-err)
+                          do
+                            respo-schema/warn-log! $ str "|[respo-webmcp] Failed to decode tool arguments: " decode-err
+                            Result :err $ str "|Failed to decode tool arguments: " decode-err
+                        (:ok args-map)
+                          let
+                              active-tool $ match (get @*registered-tools tool-name)
+                                (:some entry) (:tool entry)
+                                (:none) tool
+                            execute-tool-with-validation! active-tool args-map
+                    match outcome
                       (:ok text)
                         to-js-dict $ McpToolResult :content
                           [] $ McpTextContent :type |text :text text
@@ -405,6 +679,59 @@
               .set (shared/reflect-host) descriptor |execute execute-fn
               , descriptor
           :schema $ quote $ Fn schema/WebMcpTool (-> JsObject) (:features :io :js-ffi :state)
+        'decode-args-json $ %{} 'CodeEntry
+          :doc "|Parse serialized JSON tool arguments and verify the payload is a JSON object."
+          :code $ quote $ defn decode-args-json (text)
+            match (json:parse text)
+              (:err msg)
+                Result :err $ str "|Invalid JSON payload: " msg
+              (:ok parsed)
+                match parsed
+                  (:object entries) (Result :ok entries)
+                  (:array _)
+                    Result :err "|Expected JSON object for tool arguments, got array"
+                  (:string _)
+                    Result :err "|Expected JSON object for tool arguments, got string"
+                  (:number _)
+                    Result :err "|Expected JSON object for tool arguments, got number"
+                  (:bool _)
+                    Result :err "|Expected JSON object for tool arguments, got boolean"
+                  (:null)
+                    Result :err "|Expected JSON object for tool arguments, got null"
+          :schema $ quote $ Fn String
+            -> $ Result (Map String JsonValue) String
+          :tags $ #{} :internal
+          :tests $ [] $ %{} 'TestEntry (:name |decode-object-and-reject-non-objects)
+            :code $ quote $ do
+              assert= (decode-args-json "|{\"query\":\"hello\"}")
+                Result :ok $ {} $ |query (JsonValue :string |hello)
+              assert= (decode-args-json |[1,2,3])
+                Result :err "|Expected JSON object for tool arguments, got array"
+              assert= (decode-args-json |null)
+                Result :err "|Expected JSON object for tool arguments, got null"
+              assert=
+                match (decode-args-json |{invalid)
+                  (:err _) true
+                  (:ok _) false
+                , true
+            :tags $ #{} :unit
+        'execute-tool-with-validation! $ %{} 'CodeEntry
+          :doc "|Validate decoded arguments against a WebMcpTool input-schema and invoke its handler, logging a warning on validation failure."
+          :code $ quote $ defn execute-tool-with-validation! (active-tool args)
+            match
+              schema/validate-tool-args (:input-schema active-tool) args
+              (:err validation-err)
+                do
+                  respo-schema/warn-log! $ str "|[respo-webmcp] Invalid arguments for tool '" (:name active-tool) "|': " validation-err
+                  Result :err validation-err
+              (:ok _)
+                let
+                    handler $ :handler active-tool
+                  handler args
+          :schema $ quote $ Fn schema/WebMcpTool (Map String JsonValue)
+            -> $ Result String String
+            :features :io :js-ffi :state
+          :tags $ #{} :internal
         'host-register-tool! $ %{} 'CodeEntry
           :doc "|Register a WebMcpTool on the browser ModelContextHost when available; returns true if registered on host."
           :code $ quote $ defn host-register-tool! (tool)
@@ -430,28 +757,21 @@
               , false
           :schema $ quote $ Fn String (-> Bool) (:features :js-ffi)
         'js-args->map $ %{} 'CodeEntry
-          :doc "|Decode a JS WebMCP execute arguments object into a closed Map String JsonValue."
+          :doc "|Decode a JS WebMCP execute arguments object into Result (Map String JsonValue) String."
           :code $ quote $ defn js-args->map (raw-args)
             match (js-nullish->option raw-args)
               (:none)
-                assert-type ({}) (Map String JsonValue)
+                Result :ok $ assert-type ({}) (Map String JsonValue)
               (:some obj)
                 let
                     json-host $ js-cast js/JSON JsonHost
                   match
                     js-nullish->option $ .stringify json-host obj
                     (:none)
-                      assert-type ({}) (Map String JsonValue)
-                    (:some text)
-                      match (json:parse text)
-                        (:ok parsed)
-                          match parsed
-                            (:object entries) entries
-                            _ $ assert-type ({}) (Map String JsonValue)
-                        (:err _msg)
-                          assert-type ({}) (Map String JsonValue)
+                      Result :err "|JSON.stringify returned undefined for tool arguments"
+                    (:some text) (decode-args-json text)
           :schema $ quote $ Fn (JsNullish JsObject)
-            -> $ Map String JsonValue
+            -> $ Result (Map String JsonValue) String
             :features :js-ffi
         'json-value->js-object $ %{} 'CodeEntry
           :doc "|Encode a closed JsonValue into a plain JavaScript object via JSON.parse without dynamic property walks."
@@ -501,7 +821,7 @@
             :code $ quote $ assert= (webmcp-supported?) false
             :tags $ #{} :unit
       :ns $ %{} 'NsEntry $ :code
-        quote $ ns respo-webmcp.ffi $ :require (js-ffi.shared :as shared) (js-ffi.browser :as browser) (respo-webmcp.schema :as schema)
+        quote $ ns respo-webmcp.ffi $ :require (js-ffi.shared :as shared) (js-ffi.browser :as browser) (respo-webmcp.schema :as schema) (respo.schema :as respo-schema)
     'respo-webmcp.main $ %{} 'FileEntry
       :defs $ {}
         'main! $ %{} 'CodeEntry
@@ -509,8 +829,39 @@
           :code $ quote $ defn main! ()
             let
                 supported? $ ffi/webmcp-supported?
-                names $ core/registered-tool-names
-              println $ str "|respo-webmcp ready, supported=" supported? "|, tools=" $ count names
+                smoke-schema $ schema/schema-object "|Smoke input"
+                  {} $ |msg $ schema/schema-string |Message
+                  [] |msg
+                make-smoke-tool $ fn (tag)
+                  fn-type $ Fn String $ -> schema/WebMcpTool
+                  schema/WebMcpTool :name |respo_webmcp_smoke :description "|Smoke check tool" :input-schema smoke-schema :annotations (schema/default-annotations) :handler $ fn (args)
+                    fn-type $ Fn (Map String JsonValue)
+                      -> $ Result String String
+                      :features :io :state
+                    match (get args |msg)
+                      (:some val)
+                        match val
+                          (:string s)
+                            Result :ok $ str tag |: s
+                          _ $ Result :err "|expected string"
+                      (:none) (Result :err "|missing msg")
+                hook1 $ core/use-webmcp-tool |smoke-slot $ make-smoke-tool |v1
+                _comp1 $ .ui hook1
+                _attrs $ core/form-tool-attrs |respo_webmcp_smoke "|Smoke check tool" false
+                _pattrs $ core/param-tool-attrs |Message
+                _valid $ core/validate-tool-args smoke-schema $ {}
+                  |msg $ JsonValue :string |hi
+              core/sync-hook-tools! $ :cursor hook1
+              let
+                  hook2 $ core/use-webmcp-tool |smoke-slot $ make-smoke-tool |v2
+                  _comp2 $ .ui hook2
+                  res $ core/invoke-local-tool! |respo_webmcp_smoke $ {}
+                    |msg $ JsonValue :string |ok
+                assert= res $ Result :ok |v2:ok
+                core/teardown-hook-tools! $ :cursor hook2
+              let
+                  names $ core/registered-tool-names
+                println $ str "|respo-webmcp ready, supported=" supported? "|, tools=" $ count names
           :schema $ quote $ Fn (-> Unit) (:features :io :js-ffi :state)
         'reload! $ %{} 'CodeEntry
           :doc "|No-op hot reload hook for the library smoke entry."
@@ -586,6 +937,34 @@
               -> $ Result String String
               :features :io :state
           :schema $ quote StructDef
+        'annotations->json-value $ %{} 'CodeEntry
+          :doc "|Convert ToolAnnotations into a deterministic JsonValue object."
+          :code $ quote $ defn annotations->json-value (annotations)
+            JsonValue :object $ {}
+              |readOnlyHint $ JsonValue :bool $ :read-only-hint annotations
+              |destructiveHint $ JsonValue :bool $ :destructive-hint annotations
+              |idempotentHint $ JsonValue :bool $ :idempotent-hint annotations
+          :schema $ quote $ Fn ToolAnnotations (-> JsonValue)
+          :tests $ [] $ %{} 'TestEntry (:name |serialize-annotations)
+            :code $ quote $ let
+                defaults $ annotations->json-value $ default-annotations
+                custom $ annotations->json-value $ ToolAnnotations :read-only-hint true :destructive-hint false :idempotent-hint true
+              assert=
+                not= (json:stringify defaults) (json:stringify custom)
+                , true
+              assert=
+                json:parse $ json:stringify custom
+                Result :ok custom
+            :tags $ #{} :unit
+        'annotations->signature-value $ %{} 'CodeEntry
+          :doc "|Encode ToolAnnotations as a fixed-order JsonValue array for deterministic signature hashing."
+          :code $ quote $ defn annotations->signature-value (annotations)
+            JsonValue :array $ []
+              JsonValue :bool $ :read-only-hint annotations
+              JsonValue :bool $ :destructive-hint annotations
+              JsonValue :bool $ :idempotent-hint annotations
+          :schema $ quote $ Fn ToolAnnotations (-> JsonValue)
+          :tags $ #{} :internal
         'collect-dyn-tools $ %{} 'CodeEntry
           :doc "|Internal helper verifying object-safe Dyn WebMcpProvider dynamic dispatch."
           :code $ quote $ defn collect-dyn-tools (provider) (.webmcp-tools provider)
@@ -710,6 +1089,36 @@
                         (:none) (raise "|expected properties entry")
                   _ $ raise "|expected object JsonValue for object schema"
               :tags $ #{} :unit
+        'schema->signature-value $ %{} 'CodeEntry
+          :doc "|Encode a JsonSchema as a sorted, order-independent JsonValue array tree for deterministic signature hashing."
+          :code $ quote $ defn schema->signature-value (schema)
+            match schema
+              (:string desc)
+                JsonValue :array $ [] (JsonValue :string |string) (JsonValue :string desc)
+              (:number desc)
+                JsonValue :array $ [] (JsonValue :string |number) (JsonValue :string desc)
+              (:integer desc)
+                JsonValue :array $ [] (JsonValue :string |integer) (JsonValue :string desc)
+              (:boolean desc)
+                JsonValue :array $ [] (JsonValue :string |boolean) (JsonValue :string desc)
+              (:enum desc values)
+                JsonValue :array $ [] (JsonValue :string |enum) (JsonValue :string desc)
+                  JsonValue :array $ map values $ fn (v) (JsonValue :string v)
+              (:array desc item-schema)
+                JsonValue :array $ [] (JsonValue :string |array) (JsonValue :string desc) (schema->signature-value item-schema)
+              (:object desc properties required)
+                let
+                    sorted-keys $ sort $ .to-list (.keys properties)
+                    init-pairs $ assert-type ([]) (List JsonValue)
+                    prop-pairs $ foldl sorted-keys init-pairs $ fn (acc k)
+                      match (get properties k)
+                        (:some v)
+                          conj acc $ JsonValue :array $ [] (JsonValue :string k) (schema->signature-value v)
+                        (:none) acc
+                  JsonValue :array $ [] (JsonValue :string |object) (JsonValue :string desc) (JsonValue :array prop-pairs)
+                    JsonValue :array $ map required $ fn (r) (JsonValue :string r)
+          :schema $ quote $ Fn JsonSchema (-> JsonValue)
+          :tags $ #{} :internal
         'schema-array $ %{} 'CodeEntry
           :doc "|Build an array JsonSchema with a description and item schema."
           :code $ quote $ defn schema-array (description item-schema) (JsonSchema :array description item-schema)
@@ -734,6 +1143,156 @@
         'schema-string $ %{} 'CodeEntry (:doc "|Build a string JsonSchema with a description.")
           :code $ quote $ defn schema-string (description) (JsonSchema :string description)
           :schema $ quote $ Fn String (-> JsonSchema)
+        'validate-json-value $ %{} 'CodeEntry
+          :doc "|Validate a single JsonValue at a given field path against a JsonSchema."
+          :code $ quote $ defn validate-json-value (field-path schema val)
+            match schema
+              (:string _desc)
+                match val
+                  (:string _) (Result :ok &unit)
+                  _ $ Result :err $ str "|Invalid argument '" field-path "|': expected string"
+              (:number _desc)
+                match val
+                  (:number _) (Result :ok &unit)
+                  _ $ Result :err $ str "|Invalid argument '" field-path "|': expected number"
+              (:integer _desc)
+                match val
+                  (:number n)
+                    if
+                      = (.floor n) n
+                      Result :ok &unit
+                      Result :err $ str "|Invalid argument '" field-path "|': expected integer"
+                  _ $ Result :err $ str "|Invalid argument '" field-path "|': expected integer"
+              (:boolean _desc)
+                match val
+                  (:bool _) (Result :ok &unit)
+                  _ $ Result :err $ str "|Invalid argument '" field-path "|': expected boolean"
+              (:enum _desc allowed)
+                match val
+                  (:string s)
+                    if (.includes? allowed s) (Result :ok &unit)
+                      Result :err $ str "|Invalid argument '" field-path "|': value '" s "|' is not in allowed enum"
+                  _ $ Result :err $ str "|Invalid argument '" field-path "|': expected enum string"
+              (:array _desc item-schema)
+                match val
+                  (:array items)
+                    loop
+                        idx 0
+                        xs items
+                      fn-type $ Fn Number (List JsonValue)
+                        -> $ Result Unit String
+                      match (destruct-list xs)
+                        (:none) (Result :ok &unit)
+                        (:some head tail)
+                          match
+                            validate-json-value
+                              str field-path |[ (to-string idx) |]
+                              , item-schema head
+                            (:ok _)
+                              recur (+ idx 1) tail
+                            (:err msg) (Result :err msg)
+                  _ $ Result :err $ str "|Invalid argument '" field-path "|': expected array"
+              (:object _desc properties required)
+                match val
+                  (:object entries) (validate-object-fields field-path properties required entries)
+                  _ $ Result :err $ str "|Invalid argument '" field-path "|': expected object"
+          :schema $ quote $ Fn String JsonSchema JsonValue
+            -> $ Result Unit String
+          :tags $ #{} :internal
+        'validate-object-fields $ %{} 'CodeEntry
+          :doc "|Validate required keys and declared property schemas on an object argument map."
+          :code $ quote $ defn validate-object-fields (prefix properties required entries)
+            let
+                req-check $ loop
+                    xs required
+                  fn-type $ Fn (List String)
+                    -> $ Result Unit String
+                  match (destruct-list xs)
+                    (:none) (Result :ok &unit)
+                    (:some req-key tail)
+                      let
+                          full-key $ if (= prefix |) req-key $ str prefix |. req-key
+                        match (get entries req-key)
+                          (:none)
+                            Result :err $ str "|Missing required argument: " full-key
+                          (:some v)
+                            match v
+                              (:null)
+                                Result :err $ str "|Missing required argument: " full-key
+                              _ $ recur tail
+              match req-check
+                (:err msg) (Result :err msg)
+                (:ok _)
+                  loop
+                      ks $ .to-list $ .keys entries
+                    fn-type $ Fn (List String)
+                      -> $ Result Unit String
+                    match (destruct-list ks)
+                      (:none) (Result :ok &unit)
+                      (:some arg-key tail)
+                        match (get properties arg-key)
+                          (:none) (recur tail)
+                          (:some prop-schema)
+                            match (get entries arg-key)
+                              (:none) (recur tail)
+                              (:some arg-val)
+                                let
+                                    full-key $ if (= prefix |) arg-key $ str prefix |. arg-key
+                                  match (validate-json-value full-key prop-schema arg-val)
+                                    (:ok _) (recur tail)
+                                    (:err msg) (Result :err msg)
+          :schema $ quote $ Fn String (Map String JsonSchema) (List String) (Map String JsonValue)
+            -> $ Result Unit String
+          :tags $ #{} :internal
+        'validate-tool-args $ %{} 'CodeEntry
+          :doc "|Validate tool arguments against a JsonSchema (:required fields and declared property types)."
+          :code $ quote $ defn validate-tool-args (schema args)
+            match schema
+              (:object _desc properties required) (validate-object-fields | properties required args)
+              _ $ validate-json-value |args schema $ JsonValue :object args
+          :schema $ quote $ Fn JsonSchema (Map String JsonValue)
+            -> $ Result Unit String
+          :tests $ [] $ %{} 'TestEntry (:name |required-and-property-type-validation)
+            :code $ quote $ let
+                contract $ schema-object "|Create item"
+                  {}
+                    |title $ schema-string "|Item title"
+                    |count $ schema-int "|Repeat count"
+                    |priority $ schema-enum |Priority $ [] |low |high
+                    |tags $ schema-array "|Tag list" $ schema-string |Tag
+                  [] |title
+              assert=
+                validate-tool-args contract $ {}
+                Result :err "|Missing required argument: title"
+              assert=
+                validate-tool-args contract $ {} $ |title (JsonValue :null)
+                Result :err "|Missing required argument: title"
+              assert=
+                validate-tool-args contract $ {} $ |title (JsonValue :number 123)
+                Result :err "|Invalid argument 'title': expected string"
+              assert=
+                validate-tool-args contract $ {}
+                  |title $ JsonValue :string |Task
+                  |count $ JsonValue :number 1.5
+                Result :err "|Invalid argument 'count': expected integer"
+              assert=
+                validate-tool-args contract $ {}
+                  |title $ JsonValue :string |Task
+                  |priority $ JsonValue :string |urgent
+                Result :err "|Invalid argument 'priority': value 'urgent' is not in allowed enum"
+              assert=
+                validate-tool-args contract $ {}
+                  |title $ JsonValue :string |Task
+                  |tags $ JsonValue :array $ [] (JsonValue :string |ok) (JsonValue :bool true)
+                Result :err "|Invalid argument 'tags[1]': expected string"
+              assert=
+                validate-tool-args contract $ {}
+                  |title $ JsonValue :string |Task
+                  |count $ JsonValue :number 2
+                  |priority $ JsonValue :string |high
+                  |tags $ JsonValue :array $ [] (JsonValue :string |respo)
+                Result :ok &unit
+            :tags $ #{} :unit
         'with-description $ %{} 'CodeEntry
           :doc "|Attach a non-empty description entry to a JSON Schema object map."
           :code $ quote $ defn with-description (fields description)
