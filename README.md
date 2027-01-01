@@ -2,7 +2,7 @@
 
 为 Respo / Calcit Web 应用提供零弱类型（`hits: 0`、`hygiene: 0`）、强类型的 WebMCP（`navigator.modelContext` / `document.modelContext`）集成与组件生命周期 Hook，可直接与 Chrome WebMCP 以及 `worktools/webmcp-sidechat` 互操作。
 
-- 源码在线浏览：<a href="https://repo.calcit-lang.org/calcit-viewer/?repo=Respo/respo-webmcp.calcit" target="_blank" rel="noopener noreferrer">Calcit Viewer</a>
+- 源码在线浏览：<a href="https://viewer.calcit-lang.org/?repo=Respo/respo-webmcp.calcit" target="_blank" rel="noopener noreferrer">Calcit Viewer</a>
 - 状态：`production`（`0.2.0`，纯 Calcit / Respo 库）
 - 依赖：`Respo/respo.calcit 0.22.3`、`calcit-lang/js-ffi 0.2.59`，要求 `calcit >= 0.80.6`
 
@@ -78,7 +78,6 @@ let
       schema-object "|Echo parameters" ({} (|name (schema-string "|User name"))) ([] |name)
       , :annotations (default-annotations) :handler
         fn (args)
-          fn-type $ Fn (Map String JsonValue) (-> (Result String String)) (:features :io :state)
           match (get args |name)
             (:some val)
               match val
@@ -112,7 +111,6 @@ let
       [] |id
     fetch-tool $ async-tool |demo_async_fetch "|Fetch item asynchronously" fetch-schema (default-annotations)
       fn (args done!)
-        fn-type AsyncToolHandler
         match (get args |id)
           (:some val)
             match val
@@ -125,7 +123,6 @@ let
   invoke-local-async-tool! |demo_async_fetch
     {} $ |id (JsonValue :string |42)
     fn (res)
-      fn-type $ Fn (Result String String) (-> Unit) (:features :io :js-ffi :state)
       reset! *outcome $ Some res
       , &unit
   assert= @*outcome $ Some (Result :ok "|Fetched #42")
