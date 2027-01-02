@@ -34,6 +34,7 @@ Object.defineProperty(globalThis, "navigator", {
   writable: true,
 });
 
+const runtime = await import("../js-out/$runtime.mjs");
 const schema = await import("../js-out/respo-webmcp.schema.mjs");
 const ffi = await import("../js-out/respo-webmcp.ffi.mjs");
 const core = await import("../js-out/respo-webmcp.core.mjs");
@@ -61,13 +62,9 @@ const makeAsyncGreet = (version) =>
     (args, done) => {
       asyncInvocations += 1;
       const nameVal = args.get("name");
-      const name = nameVal?.tag === "string" ? nameVal.fields[0] : "unknown";
+      const name = nameVal?.tag === "string" ? (nameVal.$0 ?? nameVal.fields?.[0]) : "unknown";
       setTimeout(() => {
-        done({
-          __enum: "calcit.core/Result",
-          tag: "ok",
-          fields: [`Hello ${name} (${version})`],
-        });
+        done(new runtime.$Enum1("calcit.core/Result", "ok", `Hello ${name} (${version})`));
       }, 20);
     }
   );
